@@ -21,4 +21,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "camera_android"
 include(":app")
+include(":core:camera")
+include(":core:ui")
+include(":feature:capture")
+include(":feature:gallery")
+include(":feature:settings")
  
