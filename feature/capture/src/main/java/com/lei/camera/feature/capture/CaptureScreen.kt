@@ -1,14 +1,21 @@
 package com.lei.camera.feature.capture
 
 import android.Manifest
+import android.content.ContentValues
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.RectF
+import android.os.Build
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Size
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.view.LifecycleCameraController
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -22,7 +29,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -33,6 +39,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,7 +57,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size as ComposeSize
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -65,6 +71,9 @@ import com.lei.camera.core.camera.analysis.FaceDetectionResult
 import com.lei.camera.core.camera.analysis.SmileAnalyzer
 import com.lei.camera.core.camera.rememberCameraController
 import com.lei.camera.core.ui.theme.CameraAndroidTheme
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
@@ -117,11 +126,19 @@ fun CaptureRoute(
     }
     var faceUiState by remember { mutableStateOf(FaceDetectionUiState.Empty) }
     var lastSmileToastTimestamp by remember { mutableStateOf(0L) }
+    var isCapturing by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { granted -> hasPermission = granted }
     )
+
+    val pickMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val message = if (uri != null) "Image selected." else "No image selected."
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -156,17 +173,64 @@ fun CaptureRoute(
     if (hasPermission) {
         val controller = rememberCameraController(selector = cameraSelector)
 
-        val triggerManualCapture: () -> Unit = {
-            Toast.makeText(context, "TODO: 实现拍照与存储流程", Toast.LENGTH_SHORT).show()
+        val capturePhoto: (Boolean) -> Unit = { triggeredBySmile ->
+            if (isCapturing)
+            isCapturing = true
+
+            val outputOptions = createImageOutputOptions(context)
+            controller.takePicture(
+                outputOptions,
+                analysisExecutor,
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onError(exception: ImageCaptureException) {
+                        mainExecutor.execute {
+                            isCapturing = false
+                            val reason = exception.message ?: "unknown"
+                            Toast.makeText(
+                                context,
+                                "Capture failed: $reason",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        mainExecutor.execute {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                outputFileResults.savedUri?.let { uri ->
+                                    val values = ContentValues().apply {
+                                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                                    }
+                                    context.contentResolver.update(uri, values, null, null)
+                                }
+                            }
+                            isCapturing = false
+                            val baseMessage = if (triggeredBySmile) {
+                                "Smile shutter captured!"
+                            } else {
+                                "Photo saved."
+                            }
+                            val detail = outputFileResults.savedUri?.let { "\n$it" }.orEmpty()
+                            Toast.makeText(
+                                context,
+                                baseMessage + detail,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            )
         }
 
-        val triggerSmileCapture: () -> Unit = {
+        val triggerManualCapture: () -> Unit = { capturePhoto(false) }
+
+        val triggerSmileCapture = {
             val now = SystemClock.elapsedRealtime()
             if (now - lastSmileToastTimestamp > 1_200L) {
-                Toast.makeText(context, "检测到笑容，触发微笑快门", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Smile detected!", Toast.LENGTH_SHORT).show()
                 lastSmileToastTimestamp = now
             }
-            triggerManualCapture()
+            capturePhoto(true)
         }
 
         val smileAnalyzer = remember(cameraSelector) {
@@ -200,11 +264,15 @@ fun CaptureRoute(
                 faceUiState = FaceDetectionUiState.Empty
             },
             onOpenGallery = {
-                Toast.makeText(context, "TODO: 打开媒体库模块", Toast.LENGTH_SHORT).show()
+                pickMediaLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
             },
             onOpenSettings = {
-                Toast.makeText(context, "TODO: 打开相机设置模块", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "TODO: open settings", Toast.LENGTH_SHORT).show()
             },
+            smileEnabled = faceUiState.isFrontCamera,
+            capturing = isCapturing,
             modifier = modifier
         )
     } else {
@@ -224,6 +292,8 @@ private fun CaptureScreen(
     onToggleCamera: () -> Unit,
     onOpenGallery: () -> Unit,
     onOpenSettings: () -> Unit,
+    smileEnabled: Boolean,
+    capturing: Boolean,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -246,7 +316,8 @@ private fun CaptureScreen(
             onToggleCamera = onToggleCamera,
             onOpenGallery = onOpenGallery,
             onOpenSettings = onOpenSettings,
-            smileEnabled = detectionState.isFrontCamera,
+            smileEnabled = smileEnabled,
+            capturing = capturing,
             modifier = Modifier.fillMaxSize()
         )
     }
@@ -269,7 +340,7 @@ private fun PermissionRationale(
             verticalArrangement = Arrangement.Center
         ) {
             Text(
-                text = "需要相机权限以启用取景器。",
+                text = "Camera permission is required for the viewfinder.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -278,7 +349,7 @@ private fun PermissionRationale(
                 modifier = Modifier.padding(top = 16.dp),
                 onClick = onGrant
             ) {
-                Text(text = "授予相机权限")
+                Text(text = "Grant camera permission")
             }
         }
     }
@@ -297,11 +368,14 @@ private fun FaceDetectionOverlay(
         initialValue = 0.9f,
         targetValue = 1.1f,
         animationSpec = infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(durationMillis = 600, easing = FastOutSlowInEasing),
-        repeatMode = RepeatMode.Reverse
-    ),
-    label = "smilePulseValue"
-)
+            animation = androidx.compose.animation.core.tween(
+                durationMillis = 600,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "smilePulseValue"
+    )
     val effectivePulse = if (state.faces.any { it.isSmiling }) pulse else 1f
     val frameStrokeColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f)
     val smileRingColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
@@ -357,16 +431,18 @@ private fun CaptureControlsOverlay(
     onOpenGallery: () -> Unit,
     onOpenSettings: () -> Unit,
     smileEnabled: Boolean,
+    capturing: Boolean,
     modifier: Modifier = Modifier
 ) {
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(24.dp)
     ) {
         Box(
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
         ) {
             if (smileEnabled) {
                 Surface(
@@ -378,7 +454,7 @@ private fun CaptureControlsOverlay(
                     tonalElevation = 2.dp
                 ) {
                     Text(
-                        text = "微笑快门已开启",
+                        text = "Smile shutter active",
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.labelLarge
@@ -386,41 +462,60 @@ private fun CaptureControlsOverlay(
                 }
             }
 
-            Row(
-                modifier = Modifier.align(Alignment.TopEnd),
-                horizontalArrangement = Arrangement.End
-            ) {
-                IconButton(onClick = onOpenSettings) {
-                    Icon(
-                        imageVector = Icons.Filled.Settings,
-                        contentDescription = "相机设置",
-                        tint = MaterialTheme.colorScheme.onBackground
+            if (capturing) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 4.dp, top = 4.dp),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f),
+                    tonalElevation = 2.dp
+                ) {
+                    Text(
+                        text = "Saving...",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium
                     )
                 }
             }
+
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "Camera settings",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.weight(1f))
-
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onOpenGallery) {
                 Icon(
                     imageVector = Icons.Filled.PhotoLibrary,
-                    contentDescription = "打开媒体库",
+                    contentDescription = "Open gallery",
                     tint = MaterialTheme.colorScheme.onBackground
                 )
             }
 
-            ShutterButton(onClick = onCapture)
+            ShutterButton(
+                onClick = onCapture,
+                enabled = !capturing
+            )
 
             IconButton(onClick = onToggleCamera) {
                 Icon(
                     imageVector = Icons.Filled.Cameraswitch,
-                    contentDescription = "切换前后摄像头",
+                    contentDescription = "Toggle camera",
                     tint = MaterialTheme.colorScheme.onBackground
                 )
             }
@@ -431,14 +526,26 @@ private fun CaptureControlsOverlay(
 @Composable
 private fun ShutterButton(
     onClick: () -> Unit,
+    enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val containerColor = if (enabled) {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.25f)
+    }
+    val coreColor = if (enabled) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+    }
+
     Box(
         modifier = modifier
             .size(84.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
-            .clickable(onClick = onClick)
+            .background(containerColor)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(6.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -446,8 +553,16 @@ private fun ShutterButton(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primary)
+                .background(coreColor)
         )
+
+        if (!enabled) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(28.dp),
+                strokeWidth = 3.dp,
+                color = MaterialTheme.colorScheme.onPrimary
+            )
+        }
     }
 }
 
@@ -469,6 +584,7 @@ private fun CaptureControlsPreview() {
             onOpenGallery = {},
             onOpenSettings = {},
             smileEnabled = true,
+            capturing = false,
             modifier = Modifier
                 .size(width = 360.dp, height = 640.dp)
         )
@@ -495,4 +611,27 @@ private fun FaceDetectionOverlayPreview() {
                 .size(width = 360.dp, height = 640.dp)
         )
     }
+}
+
+private fun createImageOutputOptions(context: Context): ImageCapture.OutputFileOptions {
+    val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+    val contentValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$name")
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+        put(MediaStore.MediaColumns.DATE_TAKEN, System.currentTimeMillis())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CameraAndroid")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+    }
+    val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    } else {
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    }
+    return ImageCapture.OutputFileOptions.Builder(
+        context.contentResolver,
+        collection,
+        contentValues
+    ).build()
 }
