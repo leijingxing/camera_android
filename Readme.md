@@ -1,4 +1,3 @@
-好的，雷爷！下面给你一份「Android 原生 + Jetpack Compose」相机 App 的技术方案，尽量采用当前较新的官方栈（CameraX 1.5、camera-compose / viewfinder-compose、Media3、Ultra HDR、Android 14/15 适配等），可直接落地。
 
 # 1. 目标与亮点
 

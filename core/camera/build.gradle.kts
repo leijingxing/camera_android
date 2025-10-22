@@ -36,6 +36,7 @@ dependencies {
     api(libs.androidx.camera.video)
     api(libs.androidx.camera.view)
     api(libs.androidx.camera.compose)
+    implementation(libs.mlkit.face.detection)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
